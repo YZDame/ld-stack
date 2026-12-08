@@ -6,14 +6,16 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
-from .providers import PROVIDERS, ProviderError
+from .providers import PROVIDERS, ProviderError, ProviderResult
 from .router import BACKENDS, choose_backends, inspect_document
-
 
 DEFAULT_CONFIG = Path(__file__).with_name("ocr-router.example.json")
 PAGE_RE = re.compile(r"<!--\s*[Pp]age:\s*(\d+)\s*-->")
@@ -42,7 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     run = subparsers.add_parser("run", help="route and run OCR")
     _add_profile_arguments(run)
     run.add_argument("--backend", choices=("auto",) + BACKENDS, default="auto")
-    run.add_argument("--fallbacks", type=int, default=1, choices=range(0, 4))
+    run.add_argument("--fallbacks", type=int, default=1, choices=range(4))
     run.add_argument("--project-id", "--craft-id", dest="project_id", required=True)
     run.add_argument("--output-root", type=Path, default=Path("projects"))
     run.add_argument(
@@ -52,6 +54,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--allow-upload", action="store_true", help="confirm third-party upload")
     run.add_argument("--dry-run", action="store_true")
+    run.add_argument("--chunk-pages", type=int, default=0, help="split large PDFs into chunks of N pages for parallel upload")
+    run.add_argument("--concurrency", type=int, default=4, help="max parallel chunk workers when --chunk-pages is set")
+    run.add_argument("--cache-dir", type=Path, help="override SHA256 CAS OCR result cache directory")
+    run.add_argument("--no-cache", action="store_true", help="bypass SHA256 CAS OCR result cache")
 
     assemble = subparsers.add_parser("assemble", help="assemble pagewise/chunked OCR runs into unified Markdown")
     assemble.add_argument("ocr_root", type=Path, help="Directory containing timestamped or per-backend OCR runs")
@@ -217,12 +223,12 @@ def _cmd_assemble(ocr_root: Path, output_root: Path, layout: str) -> int:
             page_rel_prefix = "../../../figures/source-images" if layout == "lecture" else "../assets"
             merged_rel_prefix = "../../figures/source-images" if layout == "lecture" else "assets"
 
-            def _rewrite(prefix: str, text: str) -> str:
+            def _rewrite(prefix: str, text: str, page_num: int = global_page) -> str:
                 return IMAGE_RE.sub(
                     lambda match: (
-                        f'src="{prefix}/page-{global_page:03d}/{Path(match.group(1)).name}"'
+                        f'src="{prefix}/page-{page_num:03d}/{Path(match.group(1)).name}"'
                         if 'src="' in match.group(0)
-                        else f']({prefix}/page-{global_page:03d}/{Path(match.group(1)).name})'
+                        else f']({prefix}/page-{page_num:03d}/{Path(match.group(1)).name})'
                     ),
                     text,
                 )
@@ -303,6 +309,18 @@ def main(argv: list[str] | None = None) -> int:
     if not args.allow_upload:
         parser.error("run uploads source material; pass --allow-upload after confirming permission")
 
+    cache_root: Path | None = None
+    if not args.no_cache:
+        if args.cache_dir is not None:
+            cache_root = args.cache_dir.expanduser().resolve()
+        else:
+            env_cache = os.getenv("DOC_OCR_CACHE_DIR")
+            xdg = os.getenv("XDG_CACHE_HOME")
+            cache_root = Path(env_cache) if env_cache else (Path(xdg) if xdg else Path.home() / ".cache") / "doc-ocr"
+
+    input_path = args.input.resolve()
+    source_hash = _sha256(input_path)
+
     errors: list[dict[str, str]] = []
     attempts = 0
     for backend in selected:
@@ -315,20 +333,237 @@ def main(argv: list[str] | None = None) -> int:
         if attempts >= max_attempts:
             break
         attempts += 1
+
+        if (
+            args.chunk_pages > 0
+            and input_path.suffix.lower() == ".pdf"
+            and profile.pages > args.chunk_pages
+            and shutil.which("qpdf") is not None
+        ):
+            try:
+                chunk_dirs = _run_chunked(
+                    args,
+                    input_path=input_path,
+                    backend=backend,
+                    provider=provider,
+                    backend_config=backend_config,
+                    profile=profile,
+                    decision=decision,
+                    prior_errors=errors,
+                    cache_root=cache_root,
+                )
+            except (ProviderError, OSError, TimeoutError, subprocess.SubprocessError) as exc:
+                errors.append({"backend": backend, "error": str(exc)})
+                continue
+            print(
+                json.dumps(
+                    {
+                        "status": "ok",
+                        "backend": backend,
+                        "chunks": len(chunk_dirs),
+                        "output_dirs": [str(d) for d in chunk_dirs],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
         try:
-            result = provider.run(args.input.resolve(), backend_config)
+            result, cache_hit = _run_or_cached(
+                input_path=input_path,
+                source_hash=source_hash,
+                backend=backend,
+                provider=provider,
+                backend_config=backend_config,
+                cache_root=cache_root,
+            )
         except (ProviderError, OSError, TimeoutError) as exc:
             errors.append({"backend": backend, "error": str(exc)})
             continue
-        output_dir = _save_result(args, backend, profile.to_dict(), decision.to_dict(), result, errors)
-        print(json.dumps({"status": "ok", "backend": backend, "output_dir": str(output_dir)}, ensure_ascii=False))
+        output_dir = _save_result(
+            args,
+            backend,
+            profile.to_dict(),
+            decision.to_dict(),
+            result,
+            errors,
+            source_hash=source_hash,
+            cache_hit=cache_hit,
+        )
+        print(
+            json.dumps(
+                {"status": "ok", "backend": backend, "cache_hit": cache_hit, "output_dir": str(output_dir)},
+                ensure_ascii=False,
+            )
+        )
         return 0
     print(json.dumps({"status": "failed", "errors": errors}, ensure_ascii=False, indent=2), file=sys.stderr)
     return 1
 
 
-def _save_result(args, backend, profile, decision, result, prior_errors):
-    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+def _ocr_cache_dir(cache_root: Path, backend: str, source_hash: str, backend_config: dict[str, Any]) -> Path:
+    key_material = json.dumps(
+        {"backend": backend, "source_sha256": source_hash, "config": backend_config},
+        sort_keys=True,
+        ensure_ascii=False,
+    ).encode("utf-8")
+    digest = hashlib.sha256(key_material).hexdigest()
+    return cache_root / backend / digest
+
+
+def _load_cached_result(entry_dir: Path) -> ProviderResult | None:
+    md_path = entry_dir / "output.md"
+    raw_path = entry_dir / "raw_response.json"
+    meta_path = entry_dir / "provider_metadata.json"
+    if not (md_path.is_file() and raw_path.is_file() and meta_path.is_file()):
+        return None
+    try:
+        markdown = md_path.read_text(encoding="utf-8")
+        raw = json.loads(raw_path.read_text(encoding="utf-8"))
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        assets: list[tuple[str, bytes]] = []
+        assets_root = entry_dir / "assets"
+        if assets_root.is_dir():
+            for asset_file in sorted(p for p in assets_root.rglob("*") if p.is_file()):
+                assets.append((asset_file.relative_to(assets_root).as_posix(), asset_file.read_bytes()))
+        return ProviderResult(markdown=markdown, raw=raw, metadata=metadata, assets=assets)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _store_cached_result(entry_dir: Path, result: ProviderResult) -> None:
+    try:
+        entry_dir.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dir = entry_dir.parent / f".tmp-{entry_dir.name}-{os.getpid()}"
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        if result.assets:
+            assets_root = tmp_dir / "assets"
+            assets_root.mkdir()
+            for name, content in result.assets:
+                dest = assets_root / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(content)
+        (tmp_dir / "output.md").write_text(result.markdown.rstrip() + "\n", encoding="utf-8")
+        (tmp_dir / "raw_response.json").write_text(
+            json.dumps(result.raw, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        (tmp_dir / "provider_metadata.json").write_text(
+            json.dumps(result.metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        if not entry_dir.exists():
+            tmp_dir.replace(entry_dir)
+        else:
+            shutil.rmtree(tmp_dir)
+    except OSError:
+        pass
+
+
+def _run_or_cached(
+    *,
+    input_path: Path,
+    source_hash: str,
+    backend: str,
+    provider: Any,
+    backend_config: dict[str, Any],
+    cache_root: Path | None,
+) -> tuple[ProviderResult, bool]:
+    if cache_root is not None:
+        entry_dir = _ocr_cache_dir(cache_root, backend, source_hash, backend_config)
+        cached = _load_cached_result(entry_dir)
+        if cached is not None:
+            return cached, True
+        result = provider.run(input_path, backend_config)
+        _store_cached_result(entry_dir, result)
+        return result, False
+    return provider.run(input_path, backend_config), False
+
+
+def _run_chunked(
+    args: argparse.Namespace,
+    *,
+    input_path: Path,
+    backend: str,
+    provider: Any,
+    backend_config: dict[str, Any],
+    profile: Any,
+    decision: Any,
+    prior_errors: list[dict[str, str]],
+    cache_root: Path | None,
+) -> list[Path]:
+    chunk_size = args.chunk_pages
+    total_pages = profile.pages
+    with TemporaryDirectory(prefix="doc-ocr-chunks-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        chunks: list[tuple[int, int, Path]] = []
+        for start in range(1, total_pages + 1, chunk_size):
+            end = min(total_pages, start + chunk_size - 1)
+            chunk_pdf = tmp_dir / f"pages-{start:03d}-{end:03d}.pdf"
+            proc = subprocess.run(
+                ["qpdf", str(input_path), "--pages", ".", f"{start}-{end}", "--", str(chunk_pdf)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0 or not chunk_pdf.is_file():
+                raise ProviderError(f"qpdf chunk split failed ({start}-{end}): {proc.stderr.strip()}")
+            chunks.append((start, end, chunk_pdf))
+
+        def run_one(chunk: tuple[int, int, Path]) -> tuple[int, int, Path, str, ProviderResult, bool]:
+            start, end, chunk_pdf = chunk
+            chash = _sha256(chunk_pdf)
+            res, hit = _run_or_cached(
+                input_path=chunk_pdf,
+                source_hash=chash,
+                backend=backend,
+                provider=provider,
+                backend_config=backend_config,
+                cache_root=cache_root,
+            )
+            return start, end, chunk_pdf, chash, res, hit
+
+        workers = max(1, min(args.concurrency, len(chunks)))
+        if workers == 1:
+            outcomes = [run_one(chunk) for chunk in chunks]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                outcomes = list(pool.map(run_one, chunks))
+
+        run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        output_dirs: list[Path] = []
+        for start, end, chunk_pdf, chash, res, hit in outcomes:
+            prof_dict = {**profile.to_dict(), "path": str(chunk_pdf), "pages": end - start + 1}
+            out_dir = _save_result(
+                args,
+                backend,
+                prof_dict,
+                decision.to_dict(),
+                res,
+                prior_errors,
+                source_hash=chash,
+                cache_hit=hit,
+                run_suffix=f"-pages-{start:03d}-{end:03d}",
+                fixed_run_id=run_id,
+            )
+            output_dirs.append(out_dir)
+        return output_dirs
+
+
+def _save_result(
+    args,
+    backend,
+    profile,
+    decision,
+    result,
+    prior_errors,
+    *,
+    source_hash: str | None = None,
+    cache_hit: bool = False,
+    run_suffix: str = "",
+    fixed_run_id: str | None = None,
+):
+    run_id = (fixed_run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")) + run_suffix
     run_root = args.run_root or (args.output_root / args.project_id)
     output_dir = run_root / "ocr" / backend / run_id
     assets_dir = output_dir / "assets"
@@ -339,12 +574,13 @@ def _save_result(args, backend, profile, decision, result, prior_errors):
             asset_path = assets_dir / name
             asset_path.parent.mkdir(parents=True, exist_ok=True)
             asset_path.write_bytes(content)
-    source_hash = hashlib.sha256(args.input.read_bytes()).hexdigest()
+    resolved_hash = source_hash if source_hash is not None else _sha256(args.input)
     metadata = {
         "schema_version": 1,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_at": datetime.now(UTC).isoformat(),
         "backend": backend,
-        "source": {**profile, "sha256": source_hash},
+        "cache_hit": cache_hit,
+        "source": {**profile, "sha256": resolved_hash},
         "route": decision,
         "prior_attempt_errors": prior_errors,
         "provider": result.metadata,
