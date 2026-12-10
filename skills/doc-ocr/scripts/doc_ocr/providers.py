@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +31,86 @@ class ProviderResult:
     assets: list[tuple[str, bytes]]
 
 
+_TLS = threading.local()
+_TRANSIENT_STATUSES = {429, 500, 502, 503, 504}
+
+
+def _http_pool() -> dict[tuple[str, str, int], http.client.HTTPConnection]:
+    pool = getattr(_TLS, "http_pool", None)
+    if pool is None:
+        pool = {}
+        _TLS.http_pool = pool
+    return pool
+
+
+def _pooled_http_exchange(
+    url: str,
+    *,
+    method: str,
+    body: bytes | None,
+    headers: dict[str, str],
+    timeout: int,
+    max_retries: int = 2,
+) -> tuple[int, bytes]:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        request = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return response.status, response.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
+        except urllib.error.URLError as exc:
+            raise ProviderError(f"request failed for {url}: {exc.reason}") from exc
+
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    pool_key = (parsed.scheme, parsed.hostname, port)
+    pool = _http_pool()
+
+    req_headers = dict(headers)
+    req_headers.setdefault("Connection", "keep-alive")
+    if parsed.netloc and "Host" not in req_headers:
+        req_headers["Host"] = parsed.netloc
+
+    last_exc: Exception | None = None
+    for attempt in range(max_retries + 1):
+        conn = pool.get(pool_key)
+        if conn is None:
+            conn = (
+                http.client.HTTPSConnection(parsed.hostname, port, timeout=timeout)
+                if parsed.scheme == "https"
+                else http.client.HTTPConnection(parsed.hostname, port, timeout=timeout)
+            )
+            pool[pool_key] = conn
+        else:
+            conn.timeout = timeout
+        try:
+            conn.request(method, path, body=body, headers=req_headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            status = resp.status
+            if status in _TRANSIENT_STATUSES and attempt < max_retries:
+                time.sleep(min(2.0, 0.25 * (2**attempt)))
+                continue
+            return status, raw
+        except (http.client.HTTPException, OSError, TimeoutError) as exc:
+            last_exc = exc
+            try:
+                conn.close()
+            except OSError:
+                pass
+            pool.pop(pool_key, None)
+            if attempt < max_retries:
+                time.sleep(min(2.0, 0.25 * (2**attempt)))
+                continue
+            raise ProviderError(f"request failed for {url}: {exc}") from exc
+
+    raise ProviderError(f"request failed for {url}: {last_exc}")
+
+
 def _json_request(
     url: str,
     *,
@@ -41,15 +125,12 @@ def _json_request(
     if payload is not None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request_headers.setdefault("Content-Type", "application/json")
-    request = urllib.request.Request(url, data=body, headers=request_headers, method=method)
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:2000]
-        raise ProviderError(f"HTTP {exc.code} from {url}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise ProviderError(f"request failed for {url}: {exc.reason}") from exc
+    status, raw = _pooled_http_exchange(
+        url, method=method, body=body, headers=request_headers, timeout=timeout
+    )
+    if status >= 400:
+        detail = raw.decode("utf-8", errors="replace")[:2000]
+        raise ProviderError(f"HTTP {status} from {url}: {detail}")
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -62,15 +143,13 @@ def _bytes_request(
     headers: dict[str, str] | None = None,
     timeout: int = 900,
 ) -> bytes:
-    request = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return response.read()
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:2000]
-        raise ProviderError(f"HTTP {exc.code} from download URL: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise ProviderError(f"download failed: {exc.reason}") from exc
+    status, raw = _pooled_http_exchange(
+        url, method="GET", body=None, headers=dict(headers or {}), timeout=timeout
+    )
+    if status >= 400:
+        detail = raw.decode("utf-8", errors="replace")[:2000]
+        raise ProviderError(f"HTTP {status} from download URL: {detail}")
+    return raw
 
 
 def _strip_markdown_fence(text: str) -> str:
@@ -187,7 +266,7 @@ class PaddleProvider:
                 (
                     f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
                     f"{value}\r\n"
-                ).encode("utf-8")
+                ).encode()
             )
         safe_filename = path.name.replace('"', "_")
         chunks.extend(
@@ -195,9 +274,9 @@ class PaddleProvider:
                 (
                     f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
                     f"filename=\"{safe_filename}\"\r\nContent-Type: {_mime(path)}\r\n\r\n"
-                ).encode("utf-8"),
+                ).encode(),
                 path.read_bytes(),
-                f"\r\n--{boundary}--\r\n".encode("utf-8"),
+                f"\r\n--{boundary}--\r\n".encode(),
             ]
         )
         request_headers = dict(headers)
@@ -207,7 +286,7 @@ class PaddleProvider:
 
 def _parse_paddle_records(records: list[dict[str, Any]]) -> tuple[str, list[tuple[str, bytes]]]:
     pages: list[str] = []
-    assets: list[tuple[str, bytes]] = []
+    pending_assets: list[tuple[str, str]] = []
     page_number = 0
     for record in records:
         result = record.get("result", {})
@@ -217,14 +296,25 @@ def _parse_paddle_records(records: list[dict[str, Any]]) -> tuple[str, list[tupl
             pages.append(f"<!-- page: {page_number:03d} -->\n\n{markdown.get('text', '')}")
             for image_path, image_url in markdown.get("images", {}).items():
                 safe_path = _safe_asset_path(str(image_path), f"p{page_number:03d}-figure.png")
-                assets.append((safe_path, _bytes_request(str(image_url))))
+                pending_assets.append((safe_path, str(image_url)))
             for image_name, image_url in page.get("outputImages", {}).items():
                 safe_name = _safe_asset_path(str(image_name), f"output-{page_number:03d}")
                 suffix = Path(safe_name).suffix or ".jpg"
                 stem = str(Path(safe_name).with_suffix(""))
-                assets.append((f"{stem}-p{page_number:03d}{suffix}", _bytes_request(str(image_url))))
+                pending_assets.append((f"{stem}-p{page_number:03d}{suffix}", str(image_url)))
     if not pages:
         raise ProviderError("PaddleOCR JSONL contained no layoutParsingResults")
+
+    if not pending_assets:
+        return "\n\n".join(pages), []
+
+    workers = min(8, len(pending_assets))
+    if workers <= 1:
+        assets = [(dest, _bytes_request(url)) for dest, url in pending_assets]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            blobs = list(pool.map(_bytes_request, [url for _dest, url in pending_assets]))
+        assets = list(zip([dest for dest, _url in pending_assets], blobs, strict=True))
     return "\n\n".join(pages), assets
 
 
@@ -273,7 +363,11 @@ class MinerUProvider:
             command.extend(["--language", str(config.get("language", "ch"))])
             started = time.monotonic()
             result = subprocess.run(
-                command, capture_output=True, text=True, timeout=int(config.get("timeout", 1800))
+                command,
+                capture_output=True,
+                text=True,
+                timeout=int(config.get("timeout", 1800)),
+                check=False,
             )
             if result.returncode != 0:
                 raise ProviderError(f"MinerU exited {result.returncode}: {result.stderr[-2000:]}")

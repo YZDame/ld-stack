@@ -101,3 +101,24 @@ def test_check_png_generates_visual_preview(tmp_path: Path) -> None:
     png = tmp_path / "fig1.png"
     assert png.is_file()
     assert png.read_bytes().startswith(b"\x89PNG")
+
+
+@pytest.mark.skipif(not HAS_TOOLCHAIN, reason="requires local tsqx and asymptote")
+def test_batch_parallel_verification_and_warm_cache(tmp_path: Path) -> None:
+    cases = sorted(CASES_DIR.glob("*.tsqx"))
+    out1 = tmp_path / "out1"
+    out2 = tmp_path / "out2"
+    cache = tmp_path / "cache"
+    env = {**__import__("os").environ, "XDG_CACHE_HOME": str(cache)}
+    for out_dir in (out1, out2):
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT), "--pre", "-j", "2", "--output-dir", str(out_dir), *[str(c) for c in cases]],
+            text=True,
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        for case in cases:
+            pdf = out_dir / f"{case.stem}.pdf"
+            assert pdf.is_file() and pdf.read_bytes().startswith(b"%PDF-")
